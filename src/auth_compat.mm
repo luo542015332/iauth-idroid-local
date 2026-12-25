@@ -2169,6 +2169,170 @@ static NSDictionary* fetch_store_amd_headers();
 static NSDictionary* fetch_store_md_headers(uint64_t dsid);
 static NSData* fetch_kbsync_with_hw(uint64_t dsid, NSString* hwHint, char* outHexGuid, size_t outCap);
 
+
+// ===== Local plaintext IPA spoof (opt-in via <localipa>/enable) =====
+// Serves pre-decrypted IPAs named by Apple trackId (songId) from
+// /var/jb/var/db/idroid-auth/localipa and rewrites failing buyProduct
+// decodedObject into a successful purchase pointing at 127.0.0.1.
+static constexpr uint16_t kLocalIpaPort = 18190;
+static constexpr const char* kLocalIpaDir = "/var/jb/var/db/idroid-auth/localipa";
+static pthread_mutex_t g_local_ipa_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSString* g_local_ipa_track = nil;
+static std::atomic<int> g_local_ipa_enabled{0};
+static std::atomic<int> g_local_ipa_started{0};
+
+static void local_ipa_refresh_enabled() {
+  char p[640];
+  snprintf(p, sizeof(p), "%s/enable", kLocalIpaDir);
+  struct stat st;
+  g_local_ipa_enabled.store(stat(p, &st) == 0 ? 1 : 0, std::memory_order_relaxed);
+}
+
+static void local_ipa_note_buy(NSDictionary* body) {
+  if (!body) return;
+  local_ipa_refresh_enabled();
+  NSString* tid = nil;
+  id sid = body[@"songId"] ?: body[@"trackId"];
+  if ([sid isKindOfClass:[NSString class]]) tid = (NSString*)sid;
+  else if ([sid respondsToSelector:@selector(stringValue)]) tid = [sid stringValue];
+  pthread_mutex_lock(&g_local_ipa_mu);
+  if (tid.length > 0) g_local_ipa_track = [tid copy];
+  pthread_mutex_unlock(&g_local_ipa_mu);
+  logf("LOCALIPA note songId=%s enable=%d", tid.UTF8String ?: "none", g_local_ipa_enabled.load());
+}
+
+static id local_ipa_fake_response(id decodedObj) {
+  local_ipa_refresh_enabled();
+  if (!g_local_ipa_enabled.load(0) || ![decodedObj isKindOfClass:[NSDictionary class]]) return decodedObj;
+  NSDictionary* pd = (NSDictionary*)decodedObj;
+  NSString* tid = nil;
+  pthread_mutex_lock(&g_local_ipa_mu);
+  tid = g_local_ipa_track;
+  pthread_mutex_unlock(&g_local_ipa_mu);
+  if (tid.length == 0) return decodedObj;
+  NSString* path = [NSString stringWithFormat:@"%s/%@.ipa", kLocalIpaDir, tid];
+  struct stat sb;
+  if (stat(path.UTF8String, &sb) != 0 || sb.st_size < 1024) return decodedObj;
+  NSMutableDictionary* out = [pd mutableCopy];
+  out[@"status"] = @0;
+  out[@"failureType"] = @0;
+  out[@"errorNumber"] = @0;
+  [out removeObjectForKey:@"dialog"];
+  [out removeObjectForKey:@"errorMessageKey"];
+  [out removeObjectForKey:@"customerMessage"];
+  [out removeObjectForKey:@"action"];
+  NSString* url = [NSString stringWithFormat:@"http://127.0.0.1:%u/%@.ipa", kLocalIpaPort, tid];
+  out[@"songList"] = @[ @{
+    @"URL": url,
+    @"url": url,
+    @"songId": tid,
+    @"trackId": tid,
+    @"downloadSize": @(sb.st_size),
+    @"fileSize": @(sb.st_size),
+  } ];
+  logf("LOCALIPA spoof songId=%s size=%lld url=%s", tid.UTF8String, (long long)sb.st_size, url.UTF8String);
+  return out;
+}
+
+static void* local_ipa_server_thread(void*) {
+  int srv = socket(AF_INET, SOCK_STREAM, 0);
+  if (srv < 0) return nullptr;
+  int one = 1;
+  setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  struct sockaddr_in a;
+  memset(&a, 0, sizeof(a));
+  a.sin_family = AF_INET;
+  a.sin_port = htons(kLocalIpaPort);
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (bind(srv, (struct sockaddr*)&a, sizeof(a)) != 0) {
+    logf("LOCALIPA bind failed errno=%d", errno);
+    close(srv);
+    return nullptr;
+  }
+  listen(srv, 16);
+  logf("LOCALIPA server listening 127.0.0.1:%u", kLocalIpaPort);
+  for (;;) {
+    int c = accept(srv, nullptr, nullptr);
+    if (c < 0) continue;
+    char req[4096];
+    ssize_t n = recv(c, req, sizeof(req) - 1, 0);
+    if (n <= 0) { close(c); continue; }
+    req[n] = 0;
+    char path[256] = {0};
+    if (sscanf(req, "GET %255[^ ]", path) != 1) { close(c); continue; }
+    if (path[0] != '/' || strstr(path, "..") || strlen(path) > 120) { close(c); continue; }
+    const char* name = path + 1;
+    bool name_ok = strlen(name) > 0;
+    for (const char* q = name; *q; ++q) {
+      unsigned char ch = (unsigned char)*q;
+      if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.')) {
+        name_ok = false;
+        break;
+      }
+    }
+    if (!name_ok) { close(c); continue; }
+    char fp[768];
+    snprintf(fp, sizeof(fp), "%s/%s", kLocalIpaDir, name);
+    int fd = open(fp, O_RDONLY);
+    if (fd < 0) {
+      const char* r = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+      (void)write(c, r, strlen(r));
+      close(c);
+      continue;
+    }
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || sb.st_size <= 0) { close(fd); close(c); continue; }
+    long long off = 0, end = (long long)sb.st_size - 1;
+    int partial = 0;
+    char* rng = strstr(req, "bytes=");
+    if (rng) {
+      long long a1 = 0, b1 = 0;
+      if (sscanf(rng, "bytes=%lld-%lld", &a1, &b1) >= 1) {
+        off = a1;
+        if (b1 > 0 && b1 < (long long)sb.st_size) end = b1;
+        partial = 1;
+      }
+    }
+    long long len = end - off + 1;
+    if (len <= 0 || off >= (long long)sb.st_size) {
+      close(fd);
+      const char* r = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+      (void)write(c, r, strlen(r));
+      close(c);
+      continue;
+    }
+    char hdr[512];
+    int hl = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 %d %s\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\n"
+        "Content-Length: %lld\r\nContent-Range: bytes %lld-%lld/%lld\r\nConnection: close\r\n\r\n",
+        partial ? 206 : 200, partial ? "Partial Content" : "OK",
+        len, off, end, (long long)sb.st_size);
+    (void)write(c, hdr, (size_t)hl);
+    lseek(fd, (off_t)off, SEEK_SET);
+    char buf[65536];
+    while (len > 0) {
+      ssize_t want = len > (long long)sizeof(buf) ? (ssize_t)sizeof(buf) : (ssize_t)len;
+      ssize_t got = read(fd, buf, (size_t)want);
+      if (got <= 0) break;
+      ssize_t sent = write(c, buf, (size_t)got);
+      if (sent <= 0) break;
+      len -= sent;
+    }
+    close(fd);
+    close(c);
+    logf("LOCALIPA served %s", name);
+  }
+  return nullptr;
+}
+
+static void local_ipa_spoof_start() {
+  local_ipa_refresh_enabled();
+  if (g_local_ipa_started.exchange(1) != 0) return;
+  pthread_t th;
+  if (pthread_create(&th, nullptr, local_ipa_server_thread, nullptr) == 0) pthread_detach(th);
+}
+
 static id (*orig_ams_encode_purchase)(id, SEL) = nullptr;
 static id hook_ams_encode_purchase(id self, SEL _cmd) {
   int has_acct = 0;
@@ -2351,6 +2515,7 @@ static void hook_purchase_proto_handle(id self, SEL _cmd, id task, id metrics, i
   unsigned long dpLen = 0;
   int sinfCnt = 0;
   NSString* assetHost = @"none";
+  decodedObj = local_ipa_fake_response(decodedObj);
   if ([decodedObj isKindOfClass:[NSDictionary class]]) {
     NSDictionary* pd = (NSDictionary*)decodedObj;
     keys = join_key_names(pd);
@@ -2773,6 +2938,7 @@ static void dd_capture_request(id req) {
     if ([pl isKindOfClass:[NSDictionary class]]) {
       parsedBody = (NSDictionary*)pl;
       if ([parsedBody[@"guid"] isKindOfClass:[NSString class]]) bodyGuid = parsedBody[@"guid"];
+      local_ipa_note_buy(parsedBody);
     }
   }
 
@@ -4880,6 +5046,7 @@ static void auth_compat_init(void) {
   g_wants_aa_token_align = g_is_preferences || g_is_appleaccountd || g_is_accountsd;
 
   if (!g_is_auth_proc && !g_is_store_proc) return;
+  if (g_is_appstored) local_ipa_spoof_start();
 
   if (g_is_store_proc) load_storefront();
 
